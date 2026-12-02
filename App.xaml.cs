@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.Windows;
 using System.Windows.Threading;
+using NetPortMonitor.Native;
 using NetPortMonitor.Services;
 using NetPortMonitor.UI;
 
@@ -9,6 +10,7 @@ namespace NetPortMonitor;
 public partial class App : System.Windows.Application
 {
     private Mutex? _singleInstanceMutex;
+    private bool _ownsMutex;
     private AppSettings _settings = new();
     private NetworkMonitorService? _monitor;
     private TaskbarWidget? _taskbarWidget;
@@ -21,12 +23,43 @@ public partial class App : System.Windows.Application
     {
         base.OnStartup(e);
 
+        DispatcherUnhandledException += (_, args) =>
+        {
+            AppLogger.Error("DispatcherUnhandledException", args.Exception);
+            args.Handled = true;
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            if (args.ExceptionObject is Exception ex)
+                AppLogger.Error($"AppDomain.UnhandledException (Terminating={args.IsTerminating})", ex);
+            else
+                AppLogger.Warn($"AppDomain.UnhandledException: {args.ExceptionObject}");
+        };
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            AppLogger.Error("UnobservedTaskException", args.Exception);
+            args.SetObserved();
+        };
+        SessionEnding += (_, args) => AppLogger.Info($"SessionEnding: {args.ReasonSessionEnding}");
+
         _singleInstanceMutex = new Mutex(true, @"Local\NetPortMonitor_SingleInstance_Mutex", out bool createdNew);
+        _ownsMutex = createdNew;
         if (!createdNew)
         {
+            // Notify existing instance to open its Flyout panel instead of silently vanishing
+            IntPtr existingHost = Win32Taskbar.FindWindow(TaskbarWidget.HostClassName, "NetPortMonitor");
+            if (existingHost != IntPtr.Zero)
+            {
+                uint activateMsg = Win32Taskbar.RegisterWindowMessage(TaskbarWidget.ActivateMessageName);
+                if (activateMsg != 0)
+                    Win32Taskbar.PostMessage(existingHost, activateMsg, IntPtr.Zero, IntPtr.Zero);
+            }
+            AppLogger.Info("Second instance detected; signaled existing instance and exiting.");
             Shutdown();
             return;
         }
+
+        AppLogger.Info($"Starting NetPortMonitor (OS={Environment.OSVersion}, .NET={Environment.Version}, Exe={Environment.ProcessPath})");
 
         _settings = SettingsStore.Load();
         _monitor = new NetworkMonitorService();
@@ -38,6 +71,7 @@ public partial class App : System.Windows.Application
 
         _taskbarWidget.LeftClicked += OnWidgetLeftClicked;
         _taskbarWidget.RightClicked += OnWidgetRightClicked;
+        _taskbarWidget.ActivateRequested += OnActivateFromSecondInstance;
 
         _flyout.DisplayModeChanged += () =>
         {
@@ -49,7 +83,11 @@ public partial class App : System.Windows.Application
             if (_pollTimer != null)
                 _pollTimer.Interval = TimeSpan.FromMilliseconds(_settings.RefreshIntervalMs);
         };
-        _flyout.ExitRequested += () => Shutdown();
+        _flyout.ExitRequested += () =>
+        {
+            AppLogger.Info("Exit requested from Flyout.");
+            Shutdown();
+        };
 
         BuildContextMenu();
 
@@ -63,12 +101,16 @@ public partial class App : System.Windows.Application
         _pollTimer.Tick += (_, _) => PollOnce();
         _pollTimer.Start();
 
-        // Periodically verify taskbar docking (handles WirelessBattery appearing/exiting or Explorer resize)
+        // Periodically verify taskbar docking (handles sibling widgets appearing/exiting or Explorer resize)
         _layoutTimer = new DispatcherTimer
         {
             Interval = TimeSpan.FromSeconds(2)
         };
-        _layoutTimer.Tick += (_, _) => _taskbarWidget?.RefreshLayout();
+        _layoutTimer.Tick += (_, _) =>
+        {
+            try { _taskbarWidget?.RefreshLayout(); }
+            catch (Exception ex) { AppLogger.ErrorThrottled("RefreshLayout", ex); }
+        };
         _layoutTimer.Start();
     }
 
@@ -81,7 +123,22 @@ public partial class App : System.Windows.Application
             _taskbarWidget?.UpdateSnapshot(snapshot);
             _flyout?.UpdateSnapshot(snapshot);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            AppLogger.ErrorThrottled("PollOnce", ex);
+        }
+    }
+
+    private void OnActivateFromSecondInstance()
+    {
+        if (_flyout == null || _taskbarWidget == null) return;
+        _taskbarWidget.RefreshLayout();
+        if (_taskbarWidget.TryGetScreenRect(out var rect))
+        {
+            PollOnce();
+            _flyout.SyncToolbarVisuals();
+            _flyout.ShowAnchoredAbove(rect, _taskbarWidget.CurrentDpi);
+        }
     }
 
     private void OnWidgetLeftClicked()
@@ -159,7 +216,11 @@ public partial class App : System.Windows.Application
         };
 
         var exitItem = new System.Windows.Forms.ToolStripMenuItem("   退出 NetPortMonitor");
-        exitItem.Click += (_, _) => Shutdown();
+        exitItem.Click += (_, _) =>
+        {
+            AppLogger.Info("Exit requested from context menu.");
+            Shutdown();
+        };
 
         _contextMenu.Items.Add(openItem);
         _contextMenu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
@@ -201,12 +262,16 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        AppLogger.Info($"OnExit (code={e.ApplicationExitCode}, ownsMutex={_ownsMutex})");
         _pollTimer?.Stop();
         _layoutTimer?.Stop();
         _flyout?.Close();
         _taskbarWidget?.Dispose();
         _contextMenu?.Dispose();
-        _singleInstanceMutex?.ReleaseMutex();
+        if (_ownsMutex)
+        {
+            try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
+        }
         _singleInstanceMutex?.Dispose();
         base.OnExit(e);
     }

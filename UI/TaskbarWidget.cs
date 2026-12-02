@@ -11,7 +11,8 @@ namespace NetPortMonitor.UI;
 internal sealed class TaskbarWidget : IDisposable
 {
     private const string WidgetClassName = "NetPortMonitorWidget";
-    private const string HostClassName = "NetPortMonitorHost";
+    public const string HostClassName = "NetPortMonitorHost";
+    public const string ActivateMessageName = "NetPortMonitor_ActivateFlyout";
 
     private const int IDC_ARROW = 32512;
     private const uint TTM_ACTIVATE = 0x0401;
@@ -79,11 +80,27 @@ internal sealed class TaskbarWidget : IDisposable
     private readonly Win32Taskbar.WndProcDelegate _hostWndProc;
     private readonly IntPtr _hInstance;
     private readonly uint _taskbarCreatedMsg;
+    private readonly uint _activateMsg;
+    private readonly DrawingVisual _visual;
 
     private IntPtr _hostHwnd;
     private IntPtr _widgetHwnd;
     private IntPtr _tooltipHwnd;
     private IntPtr _trayHwnd;
+
+    // Reusable render surface & native DIB (prevents WPF RenderTargetBitmap / GDI / handle leaks)
+    private RenderTargetBitmap? _rtb;
+    private byte[]? _pixelBuffer;
+    private IntPtr _memDc;
+    private IntPtr _hBitmap;
+    private IntPtr _oldBitmap;
+    private IntPtr _dibBits;
+    private int _surfaceW;
+    private int _surfaceH;
+    private string _lastRenderKey = "";
+    private double _cachedMetricFontPx = -1;
+    private double _cachedGlyphTop;
+    private double _cachedGlyphHeight;
 
     private bool _classesRegistered;
     private bool _isHovered;
@@ -104,6 +121,7 @@ internal sealed class TaskbarWidget : IDisposable
 
     public event Action? LeftClicked;
     public event Action<int, int>? RightClicked;
+    public event Action? ActivateRequested;
 
     public TaskbarWidget()
     {
@@ -111,6 +129,11 @@ internal sealed class TaskbarWidget : IDisposable
         _widgetWndProc = WidgetWndProc;
         _hostWndProc = HostWndProc;
         _taskbarCreatedMsg = Win32Taskbar.RegisterWindowMessage("TaskbarCreated");
+        _activateMsg = Win32Taskbar.RegisterWindowMessage(ActivateMessageName);
+
+        _visual = new DrawingVisual();
+        TextOptions.SetTextFormattingMode(_visual, TextFormattingMode.Display);
+        TextOptions.SetTextRenderingMode(_visual, TextRenderingMode.Grayscale);
 
         RegisterWindowClasses();
         CreateHostWindow();
@@ -224,11 +247,17 @@ internal sealed class TaskbarWidget : IDisposable
             0, 0, _width, _height,
             _trayHwnd, IntPtr.Zero, _hInstance, IntPtr.Zero);
 
-        if (_widgetHwnd == IntPtr.Zero) return;
+        if (_widgetHwnd == IntPtr.Zero)
+        {
+            AppLogger.Warn($"AttachToTaskbar: CreateWindowEx failed, err={Marshal.GetLastWin32Error()}");
+            return;
+        }
 
         _lastX = _lastY = _lastW = _lastH = -1;
+        _lastRenderKey = "";
         CreateTooltip();
         RenderAndPosition(forceLayout: true);
+        AppLogger.Info($"Attached to taskbar Shell_TrayWnd=0x{_trayHwnd.ToInt64():X}, DPI={_dpi}, Size={_width}x{_height}");
     }
 
     private void CreateTooltip()
@@ -313,15 +342,27 @@ internal sealed class TaskbarWidget : IDisposable
         double scale = _dpi / 96.0;
         int trayHeight = trayRect.Height;
         string label = FormatTaskbarText(_latestSnapshot, _displayMode);
+        var fgColor = ResolveForegroundColor(_latestSnapshot, _isLightTaskbar);
 
-        // Render at physical pixels with DirectWrite Display mode so glyphs and strokes align cleanly
-        // At 144 DPI (1.5x): fontPx = 19.5px -> exact 14px cap height (matching WirelessBattery's "82%" Y=[29..42])
         double fontPx = Math.Round(13.0 * scale);
         double iconW = Math.Round(13.5 * scale); // ~20px at 150% DPI
         double gap = Math.Round(5.5 * scale);    // ~8px at 150% DPI (matching WirelessBattery's 8px gap)
         double padX = Math.Round(8.0 * scale);   // ~12px at 150% DPI
 
-        var fgColor = ResolveForegroundColor(_latestSnapshot, _isLightTaskbar);
+        // Fast early-out: check if docked X, height, label, color, hover, and theme are all unchanged
+        int minWidth = _displayMode == TaskbarDisplayMode.UsedAndRemaining
+            ? (int)Math.Round(84 * scale)
+            : (int)Math.Round(56 * scale);
+
+        // Estimate/measure text width cheaply only when label/font changes, or reuse exact FormattedText
+        string fastKey = $"{label}|{fgColor.R},{fgColor.G},{fgColor.B}|{_isHovered}|{_isLightTaskbar}|{_dpi}|{trayHeight}|{_displayMode}";
+        if (!forceLayout && fastKey == _lastRenderKey && _lastW > 0)
+        {
+            int curX = ComputeDockedX(trayRect, _lastW, scale);
+            if (curX == _lastX && trayHeight == _lastH)
+                return;
+        }
+
         var fgBrush = new SolidColorBrush(fgColor);
         fgBrush.Freeze();
 
@@ -336,12 +377,26 @@ internal sealed class TaskbarWidget : IDisposable
             TextFormattingMode.Display,
             1.0);
 
-        var textGeomBounds = ft.BuildGeometry(new System.Windows.Point(0, 0)).Bounds;
-        double inkedTextW = textGeomBounds.IsEmpty ? ft.Width : textGeomBounds.Width;
+        // Cache exact inked vertical cap-height bounds once per fontPx (avoids allocating BuildGeometry every tick)
+        if (Math.Abs(_cachedMetricFontPx - fontPx) > 0.01)
+        {
+            var sampleFt = new FormattedText(
+                "82%",
+                System.Globalization.CultureInfo.CurrentUICulture,
+                System.Windows.FlowDirection.LeftToRight,
+                TaskbarTypeface,
+                fontPx,
+                fgBrush,
+                null,
+                TextFormattingMode.Display,
+                1.0);
+            var sb = sampleFt.BuildGeometry(new System.Windows.Point(0, 0)).Bounds;
+            _cachedGlyphTop = sb.IsEmpty ? 0 : sb.Top;
+            _cachedGlyphHeight = sb.IsEmpty ? sampleFt.Height : sb.Height;
+            _cachedMetricFontPx = fontPx;
+        }
 
-        int minWidth = _displayMode == TaskbarDisplayMode.UsedAndRemaining
-            ? (int)Math.Round(84 * scale)
-            : (int)Math.Round(56 * scale);
+        double inkedTextW = ft.Width;
         int rawWidth = (int)Math.Ceiling(padX * 2 + iconW + gap + inkedTextW);
         int targetWidth = Math.Max(minWidth, ((rawWidth + 7) / 8) * 8);
 
@@ -365,7 +420,12 @@ internal sealed class TaskbarWidget : IDisposable
             _lastH = _height;
         }
 
-        RenderDirectWriteSurface(ft, textGeomBounds, fgBrush, iconW, gap, scale);
+        if (!geometryChanged && fastKey == _lastRenderKey)
+            return;
+
+        _lastRenderKey = fastKey;
+        var textBounds = new Rect(0, _cachedGlyphTop, inkedTextW, _cachedGlyphHeight);
+        RenderDirectWriteSurface(ft, textBounds, fgBrush, iconW, gap, scale);
     }
 
     private int ComputeDockedX(Win32Taskbar.RECT trayRect, int myWidth, double scale)
@@ -423,11 +483,11 @@ internal sealed class TaskbarWidget : IDisposable
     {
         if (_width <= 0 || _height <= 0) return;
 
-        var visual = new DrawingVisual();
-        TextOptions.SetTextFormattingMode(visual, TextFormattingMode.Display);
-        TextOptions.SetTextRenderingMode(visual, TextRenderingMode.Grayscale);
+        EnsureRenderResources(_width, _height);
+        if (_rtb == null || _pixelBuffer == null || _dibBits == IntPtr.Zero || _memDc == IntPtr.Zero)
+            return;
 
-        using (var dc = visual.RenderOpen())
+        using (var dc = _visual.RenderOpen())
         {
             if (_isHovered)
             {
@@ -457,14 +517,106 @@ internal sealed class TaskbarWidget : IDisposable
             dc.DrawText(ft, new System.Windows.Point(textDrawX, textDrawY));
         }
 
-        var rtb = new RenderTargetBitmap(_width, _height, 96, 96, PixelFormats.Pbgra32);
-        rtb.Render(visual);
+        _rtb.Clear();
+        _rtb.Render(_visual);
 
         int stride = _width * 4;
-        byte[] pixels = new byte[stride * _height];
-        rtb.CopyPixels(pixels, stride, 0);
+        _rtb.CopyPixels(_pixelBuffer, stride, 0);
+        CommitCachedSurface(_width, _height);
+    }
 
-        CommitPbgraPixels(pixels, _width, _height);
+    private void EnsureRenderResources(int w, int h)
+    {
+        if (_surfaceW == w && _surfaceH == h && _rtb != null && _memDc != IntPtr.Zero && _hBitmap != IntPtr.Zero)
+            return;
+
+        ReleaseRenderResources();
+
+        _rtb = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+        _pixelBuffer = new byte[w * h * 4];
+
+        IntPtr screenDc = Win32Taskbar.GetDC(IntPtr.Zero);
+        try
+        {
+            _memDc = Win32Taskbar.CreateCompatibleDC(screenDc);
+            var bmi = new BITMAPINFO
+            {
+                bmiHeader = new BITMAPINFOHEADER
+                {
+                    biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
+                    biWidth = w,
+                    biHeight = -h,
+                    biPlanes = 1,
+                    biBitCount = 32,
+                    biCompression = 0
+                }
+            };
+            _hBitmap = CreateDIBSection(screenDc, ref bmi, 0, out _dibBits, IntPtr.Zero, 0);
+            if (_memDc != IntPtr.Zero && _hBitmap != IntPtr.Zero)
+                _oldBitmap = Win32Taskbar.SelectObject(_memDc, _hBitmap);
+        }
+        finally
+        {
+            Win32Taskbar.ReleaseDC(IntPtr.Zero, screenDc);
+        }
+
+        _surfaceW = w;
+        _surfaceH = h;
+    }
+
+    private void ReleaseRenderResources()
+    {
+        if (_memDc != IntPtr.Zero && _oldBitmap != IntPtr.Zero)
+            Win32Taskbar.SelectObject(_memDc, _oldBitmap);
+        if (_hBitmap != IntPtr.Zero)
+            Win32Taskbar.DeleteObject(_hBitmap);
+        if (_memDc != IntPtr.Zero)
+            Win32Taskbar.DeleteDC(_memDc);
+
+        _oldBitmap = IntPtr.Zero;
+        _hBitmap = IntPtr.Zero;
+        _memDc = IntPtr.Zero;
+        _dibBits = IntPtr.Zero;
+        _rtb = null;
+        _pixelBuffer = null;
+        _surfaceW = 0;
+        _surfaceH = 0;
+    }
+
+    private void CommitCachedSurface(int w, int h)
+    {
+        if (_pixelBuffer == null || _dibBits == IntPtr.Zero || _memDc == IntPtr.Zero) return;
+
+        Marshal.Copy(_pixelBuffer, 0, _dibBits, _pixelBuffer.Length);
+
+        IntPtr screenDc = Win32Taskbar.GetDC(IntPtr.Zero);
+        try
+        {
+            var size = new Win32Taskbar.SIZE(w, h);
+            var srcPt = new Win32Taskbar.POINT(0, 0);
+            var blend = new Win32Taskbar.BLENDFUNCTION
+            {
+                BlendOp = Win32Taskbar.AC_SRC_OVER,
+                BlendFlags = 0,
+                SourceConstantAlpha = 255,
+                AlphaFormat = Win32Taskbar.AC_SRC_ALPHA
+            };
+
+            Win32Taskbar.UpdateLayeredWindow(
+                _widgetHwnd,
+                screenDc,
+                IntPtr.Zero,
+                ref size,
+                _memDc,
+                ref srcPt,
+                0,
+                ref blend,
+                Win32Taskbar.ULW_ALPHA);
+        }
+        finally
+        {
+            Win32Taskbar.ReleaseDC(IntPtr.Zero, screenDc);
+        }
     }
 
     private static void DrawCrispConnectionIcon(
@@ -518,64 +670,6 @@ internal sealed class TaskbarWidget : IDisposable
         }
         botHead.Freeze();
         dc.DrawGeometry(null, pen, botHead);
-    }
-
-    private void CommitPbgraPixels(byte[] pixels, int w, int h)
-    {
-        IntPtr screenDc = Win32Taskbar.GetDC(IntPtr.Zero);
-        IntPtr memDc = Win32Taskbar.CreateCompatibleDC(screenDc);
-        IntPtr hBitmap = IntPtr.Zero;
-        IntPtr oldBitmap = IntPtr.Zero;
-
-        try
-        {
-            var bmi = new BITMAPINFO
-            {
-                bmiHeader = new BITMAPINFOHEADER
-                {
-                    biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
-                    biWidth = w,
-                    biHeight = -h, // top-down DIB matching RenderTargetBitmap row order
-                    biPlanes = 1,
-                    biBitCount = 32,
-                    biCompression = 0
-                }
-            };
-
-            hBitmap = CreateDIBSection(screenDc, ref bmi, 0, out IntPtr bitsPtr, IntPtr.Zero, 0);
-            if (hBitmap == IntPtr.Zero || bitsPtr == IntPtr.Zero) return;
-
-            Marshal.Copy(pixels, 0, bitsPtr, pixels.Length);
-            oldBitmap = Win32Taskbar.SelectObject(memDc, hBitmap);
-
-            var size = new Win32Taskbar.SIZE(w, h);
-            var srcPt = new Win32Taskbar.POINT(0, 0);
-            var blend = new Win32Taskbar.BLENDFUNCTION
-            {
-                BlendOp = Win32Taskbar.AC_SRC_OVER,
-                BlendFlags = 0,
-                SourceConstantAlpha = 255,
-                AlphaFormat = Win32Taskbar.AC_SRC_ALPHA
-            };
-
-            Win32Taskbar.UpdateLayeredWindow(
-                _widgetHwnd,
-                screenDc,
-                IntPtr.Zero,
-                ref size,
-                memDc,
-                ref srcPt,
-                0,
-                ref blend,
-                Win32Taskbar.ULW_ALPHA);
-        }
-        finally
-        {
-            if (oldBitmap != IntPtr.Zero) Win32Taskbar.SelectObject(memDc, oldBitmap);
-            if (hBitmap != IntPtr.Zero) Win32Taskbar.DeleteObject(hBitmap);
-            Win32Taskbar.DeleteDC(memDc);
-            Win32Taskbar.ReleaseDC(IntPtr.Zero, screenDc);
-        }
     }
 
     private static System.Windows.Media.Color ResolveForegroundColor(NetworkSnapshot? s, bool isLightTaskbar)
@@ -633,7 +727,14 @@ internal sealed class TaskbarWidget : IDisposable
     {
         if (msg == _taskbarCreatedMsg && _taskbarCreatedMsg != 0)
         {
+            AppLogger.Info("Received TaskbarCreated; re-attaching widget.");
             AttachToTaskbar();
+            return IntPtr.Zero;
+        }
+        if (msg == _activateMsg && _activateMsg != 0)
+        {
+            AppLogger.Info("Received second-instance activate request.");
+            ActivateRequested?.Invoke();
             return IntPtr.Zero;
         }
         if (msg == Win32Taskbar.WM_SETTINGCHANGE || msg == Win32Taskbar.WM_DISPLAYCHANGE)
@@ -711,6 +812,7 @@ internal sealed class TaskbarWidget : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        ReleaseRenderResources();
         DestroyWidgetAndTooltip();
         if (_hostHwnd != IntPtr.Zero && Win32Taskbar.IsWindow(_hostHwnd))
             Win32Taskbar.DestroyWindow(_hostHwnd);

@@ -28,8 +28,8 @@ public sealed class NetworkMonitorService
 
     public NetworkSnapshot Collect()
     {
-        // Refresh OS dynamic port range periodically in background (every 60s)
-        if ((DateTime.UtcNow - _lastRangeRefresh).TotalSeconds >= 60 &&
+        // Refresh OS dynamic port range periodically in background (every 5 minutes)
+        if ((DateTime.UtcNow - _lastRangeRefresh).TotalSeconds >= 300 &&
             Interlocked.CompareExchange(ref _rangeRefreshing, 1, 0) == 0)
         {
             Task.Run(() =>
