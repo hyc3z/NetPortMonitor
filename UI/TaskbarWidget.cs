@@ -78,6 +78,7 @@ internal sealed class TaskbarWidget : IDisposable
 
     private readonly Win32Taskbar.WndProcDelegate _widgetWndProc;
     private readonly Win32Taskbar.WndProcDelegate _hostWndProc;
+    private readonly Win32Taskbar.WinEventDelegate _winEventProc;
     private readonly IntPtr _hInstance;
     private readonly uint _taskbarCreatedMsg;
     private readonly uint _activateMsg;
@@ -87,6 +88,13 @@ internal sealed class TaskbarWidget : IDisposable
     private IntPtr _widgetHwnd;
     private IntPtr _tooltipHwnd;
     private IntPtr _trayHwnd;
+    private IntPtr _hookShowHide;
+    private IntPtr _hookLocation;
+
+    // Remember recently visible sibling widgets so brief hide/show flashes (e.g. mouse wake/refresh) do not jitter or collide
+    private readonly Dictionary<IntPtr, SiblingSlot> _siblingMemory = new();
+    private const double SiblingHideHoldSeconds = 2.5;
+    private bool _inLayout;
 
     // Reusable render surface & native DIB (prevents WPF RenderTargetBitmap / GDI / handle leaks)
     private RenderTargetBitmap? _rtb;
@@ -119,6 +127,9 @@ internal sealed class TaskbarWidget : IDisposable
     private string _lastTooltipText = "";
     private bool _disposed;
 
+    private readonly record struct SiblingSlot(int Width, int LeftRel, int RightRel, DateTime LastVisibleUtc);
+    private readonly record struct HorizontalSpan(int Left, int Right);
+
     public event Action? LeftClicked;
     public event Action<int, int>? RightClicked;
     public event Action? ActivateRequested;
@@ -128,6 +139,7 @@ internal sealed class TaskbarWidget : IDisposable
         _hInstance = Win32Taskbar.GetModuleHandle(null);
         _widgetWndProc = WidgetWndProc;
         _hostWndProc = HostWndProc;
+        _winEventProc = OnWinEvent;
         _taskbarCreatedMsg = Win32Taskbar.RegisterWindowMessage("TaskbarCreated");
         _activateMsg = Win32Taskbar.RegisterWindowMessage(ActivateMessageName);
 
@@ -138,6 +150,7 @@ internal sealed class TaskbarWidget : IDisposable
         RegisterWindowClasses();
         CreateHostWindow();
         AttachToTaskbar();
+        InstallWinEventHooks();
     }
 
     public TaskbarDisplayMode DisplayMode
@@ -255,6 +268,7 @@ internal sealed class TaskbarWidget : IDisposable
 
         _lastX = _lastY = _lastW = _lastH = -1;
         _lastRenderKey = "";
+        _siblingMemory.Clear();
         CreateTooltip();
         RenderAndPosition(forceLayout: true);
         AppLogger.Info($"Attached to taskbar Shell_TrayWnd=0x{_trayHwnd.ToInt64():X}, DPI={_dpi}, Size={_width}x{_height}");
@@ -326,62 +340,65 @@ internal sealed class TaskbarWidget : IDisposable
 
     private void RenderAndPosition(bool forceLayout)
     {
+        if (_inLayout || _disposed) return;
         if (_widgetHwnd == IntPtr.Zero || !Win32Taskbar.IsWindow(_widgetHwnd) || _trayHwnd == IntPtr.Zero)
             return;
 
-        uint newDpi = Win32Taskbar.GetDpiForWindow(_trayHwnd);
-        if (newDpi > 0 && newDpi != _dpi)
+        _inLayout = true;
+        try
         {
-            _dpi = newDpi;
-            forceLayout = true;
-        }
+            uint newDpi = Win32Taskbar.GetDpiForWindow(_trayHwnd);
+            if (newDpi > 0 && newDpi != _dpi)
+            {
+                _dpi = newDpi;
+                forceLayout = true;
+            }
 
-        if (!Win32Taskbar.GetWindowRect(_trayHwnd, out var trayRect) || trayRect.Height <= 0)
-            return;
-
-        double scale = _dpi / 96.0;
-        int trayHeight = trayRect.Height;
-        string label = FormatTaskbarText(_latestSnapshot, _displayMode);
-        var fgColor = ResolveForegroundColor(_latestSnapshot, _isLightTaskbar);
-
-        double fontPx = Math.Round(13.0 * scale);
-        double iconW = Math.Round(13.5 * scale); // ~20px at 150% DPI
-        double gap = Math.Round(5.5 * scale);    // ~8px at 150% DPI (matching WirelessBattery's 8px gap)
-        double padX = Math.Round(8.0 * scale);   // ~12px at 150% DPI
-
-        // Fast early-out: check if docked X, height, label, color, hover, and theme are all unchanged
-        int minWidth = _displayMode == TaskbarDisplayMode.UsedAndRemaining
-            ? (int)Math.Round(84 * scale)
-            : (int)Math.Round(56 * scale);
-
-        // Estimate/measure text width cheaply only when label/font changes, or reuse exact FormattedText
-        string fastKey = $"{label}|{fgColor.R},{fgColor.G},{fgColor.B}|{_isHovered}|{_isLightTaskbar}|{_dpi}|{trayHeight}|{_displayMode}";
-        if (!forceLayout && fastKey == _lastRenderKey && _lastW > 0)
-        {
-            int curX = ComputeDockedX(trayRect, _lastW, scale);
-            if (curX == _lastX && trayHeight == _lastH)
+            if (!Win32Taskbar.GetWindowRect(_trayHwnd, out var trayRect) || trayRect.Height <= 0)
                 return;
-        }
 
-        var fgBrush = new SolidColorBrush(fgColor);
-        fgBrush.Freeze();
+            double scale = _dpi / 96.0;
+            int trayHeight = trayRect.Height;
+            string label = FormatTaskbarText(_latestSnapshot, _displayMode);
+            var fgColor = ResolveForegroundColor(_latestSnapshot, _isLightTaskbar);
 
-        var ft = new FormattedText(
-            label,
-            System.Globalization.CultureInfo.CurrentUICulture,
-            System.Windows.FlowDirection.LeftToRight,
-            TaskbarTypeface,
-            fontPx,
-            fgBrush,
-            null,
-            TextFormattingMode.Display,
-            1.0);
+            double fontPx = Math.Round(13.0 * scale);
+            double iconW = Math.Round(13.5 * scale); // ~20px at 150% DPI
+            double gap = Math.Round(5.5 * scale);    // ~8px at 150% DPI (matching WirelessBattery's 8px gap)
+            double padX = Math.Round(8.0 * scale);   // ~12px at 150% DPI
 
-        // Cache exact inked vertical cap-height bounds once per fontPx (avoids allocating BuildGeometry every tick)
-        if (Math.Abs(_cachedMetricFontPx - fontPx) > 0.01)
-        {
-            var sampleFt = new FormattedText(
-                "82%",
+            int minWidth = _displayMode == TaskbarDisplayMode.UsedAndRemaining
+                ? (int)Math.Round(84 * scale)
+                : (int)Math.Round(56 * scale);
+
+            // Fast early-out: verify BOTH logical state AND real screen rect + Z-order
+            string fastKey = $"{label}|{fgColor.R},{fgColor.G},{fgColor.B}|{_isHovered}|{_isLightTaskbar}|{_dpi}|{trayHeight}|{_displayMode}";
+            if (!forceLayout && fastKey == _lastRenderKey && _lastW > 0)
+            {
+                int curX = ComputeDockedX(trayRect, _lastW, scale);
+                bool rectDrifted = !Win32Taskbar.GetWindowRect(_widgetHwnd, out var curRect) ||
+                                   (curRect.Left - trayRect.Left) != curX ||
+                                   (curRect.Top - trayRect.Top) != 0 ||
+                                   curRect.Width != _lastW ||
+                                   curRect.Height != trayHeight;
+                bool zCovered = IsBehindTaskbarContentBridge(_widgetHwnd);
+
+                if (!rectDrifted && !zCovered && curX == _lastX && trayHeight == _lastH)
+                    return;
+
+                // Only position or Z-order changed; reposition without re-rendering bitmap
+                if ((rectDrifted || zCovered) && trayHeight == _lastH)
+                {
+                    ApplyWindowPosition(curX, 0, _lastW, trayHeight, ensureAboveBridge: zCovered);
+                    return;
+                }
+            }
+
+            var fgBrush = new SolidColorBrush(fgColor);
+            fgBrush.Freeze();
+
+            var ft = new FormattedText(
+                label,
                 System.Globalization.CultureInfo.CurrentUICulture,
                 System.Windows.FlowDirection.LeftToRight,
                 TaskbarTypeface,
@@ -390,43 +407,121 @@ internal sealed class TaskbarWidget : IDisposable
                 null,
                 TextFormattingMode.Display,
                 1.0);
-            var sb = sampleFt.BuildGeometry(new System.Windows.Point(0, 0)).Bounds;
-            _cachedGlyphTop = sb.IsEmpty ? 0 : sb.Top;
-            _cachedGlyphHeight = sb.IsEmpty ? sampleFt.Height : sb.Height;
-            _cachedMetricFontPx = fontPx;
+
+            // Cache exact inked vertical cap-height bounds once per fontPx (avoids allocating BuildGeometry every tick)
+            if (Math.Abs(_cachedMetricFontPx - fontPx) > 0.01)
+            {
+                var sampleFt = new FormattedText(
+                    "82%",
+                    System.Globalization.CultureInfo.CurrentUICulture,
+                    System.Windows.FlowDirection.LeftToRight,
+                    TaskbarTypeface,
+                    fontPx,
+                    fgBrush,
+                    null,
+                    TextFormattingMode.Display,
+                    1.0);
+                var sb = sampleFt.BuildGeometry(new System.Windows.Point(0, 0)).Bounds;
+                _cachedGlyphTop = sb.IsEmpty ? 0 : sb.Top;
+                _cachedGlyphHeight = sb.IsEmpty ? sampleFt.Height : sb.Height;
+                _cachedMetricFontPx = fontPx;
+            }
+
+            double inkedTextW = ft.Width;
+            int rawWidth = (int)Math.Ceiling(padX * 2 + iconW + gap + inkedTextW);
+            int targetWidth = Math.Max(minWidth, ((rawWidth + 7) / 8) * 8);
+
+            int x = ComputeDockedX(trayRect, targetWidth, scale);
+            int y = 0;
+
+            bool rectChanged = !Win32Taskbar.GetWindowRect(_widgetHwnd, out var actualRect) ||
+                               (actualRect.Left - trayRect.Left) != x ||
+                               (actualRect.Top - trayRect.Top) != y ||
+                               actualRect.Width != targetWidth ||
+                               actualRect.Height != trayHeight;
+            bool sizeChanged = targetWidth != _lastW || trayHeight != _lastH;
+            bool needZFix = forceLayout || IsBehindTaskbarContentBridge(_widgetHwnd);
+            bool geometryChanged = forceLayout || rectChanged || x != _lastX || y != _lastY || sizeChanged;
+
+            _width = targetWidth;
+            _height = trayHeight;
+
+            if (geometryChanged || needZFix)
+            {
+                ApplyWindowPosition(x, y, _width, _height, ensureAboveBridge: needZFix);
+            }
+
+            if (!forceLayout && !sizeChanged && fastKey == _lastRenderKey)
+                return;
+
+            _lastRenderKey = fastKey;
+            var textBounds = new Rect(0, _cachedGlyphTop, inkedTextW, _cachedGlyphHeight);
+            RenderDirectWriteSurface(ft, textBounds, fgBrush, iconW, gap, scale);
         }
-
-        double inkedTextW = ft.Width;
-        int rawWidth = (int)Math.Ceiling(padX * 2 + iconW + gap + inkedTextW);
-        int targetWidth = Math.Max(minWidth, ((rawWidth + 7) / 8) * 8);
-
-        int x = ComputeDockedX(trayRect, targetWidth, scale);
-        int y = 0;
-
-        bool geometryChanged = forceLayout || x != _lastX || y != _lastY || targetWidth != _lastW || trayHeight != _lastH;
-        _width = targetWidth;
-        _height = trayHeight;
-
-        if (geometryChanged)
+        finally
         {
-            Win32Taskbar.SetWindowPos(
-                _widgetHwnd,
-                Win32Taskbar.HWND_TOP,
-                x, y, _width, _height,
-                Win32Taskbar.SWP_NOACTIVATE | Win32Taskbar.SWP_SHOWWINDOW);
-            _lastX = x;
-            _lastY = y;
-            _lastW = _width;
-            _lastH = _height;
+            _inLayout = false;
+        }
+    }
+
+    private void ApplyWindowPosition(int x, int y, int width, int height, bool ensureAboveBridge)
+    {
+        uint flags = Win32Taskbar.SWP_NOACTIVATE | Win32Taskbar.SWP_SHOWWINDOW;
+        IntPtr insertAfter = Win32Taskbar.HWND_TOP;
+
+        if (!ensureAboveBridge)
+        {
+            // Keep current Z-order so we never fight sibling widgets (like WirelessBattery) for HWND_TOP
+            flags |= Win32Taskbar.SWP_NOZORDER;
+        }
+        else
+        {
+            // Place right behind an existing top sibling widget if it is above DesktopWindowContentBridge
+            IntPtr firstChild = Win32Taskbar.GetWindow(_trayHwnd, Win32Taskbar.GW_CHILD);
+            if (firstChild != IntPtr.Zero && firstChild != _widgetHwnd &&
+                !IsSystemTaskbarChildClass(Win32Taskbar.GetClassNameFast(firstChild)) &&
+                !IsBehindTaskbarContentBridge(firstChild))
+            {
+                insertAfter = firstChild;
+            }
         }
 
-        if (!geometryChanged && fastKey == _lastRenderKey)
-            return;
-
-        _lastRenderKey = fastKey;
-        var textBounds = new Rect(0, _cachedGlyphTop, inkedTextW, _cachedGlyphHeight);
-        RenderDirectWriteSurface(ft, textBounds, fgBrush, iconW, gap, scale);
+        Win32Taskbar.SetWindowPos(_widgetHwnd, insertAfter, x, y, width, height, flags);
+        _lastX = x;
+        _lastY = y;
+        _lastW = width;
+        _lastH = height;
     }
+
+    private bool IsBehindTaskbarContentBridge(IntPtr targetHwnd)
+    {
+        if (targetHwnd == IntPtr.Zero) return false;
+        IntPtr cur = Win32Taskbar.GetWindow(targetHwnd, Win32Taskbar.GW_HWNDPREV);
+        int guard = 0;
+        while (cur != IntPtr.Zero && guard++ < 64)
+        {
+            if (Win32Taskbar.GetClassNameFast(cur) == "Windows.UI.Composition.DesktopWindowContentBridge")
+                return true;
+            cur = Win32Taskbar.GetWindow(cur, Win32Taskbar.GW_HWNDPREV);
+        }
+        return false;
+    }
+
+    private static bool IsSystemTaskbarChildClass(string cls) => cls is
+        "TrayNotifyWnd" or
+        "ReBarWindow32" or
+        "TrayDummySearchControl" or
+        "MSTaskSwWClass" or
+        "Windows.UI.Composition.DesktopWindowContentBridge" or
+        "Windows.UI.Core.CoreWindow" or
+        "Start" or
+        "TrayButton" or
+        "ShellFeedsTaskbarViewWindow" or
+        "Shell_SecondaryTrayWnd" or
+        "TrayShowDesktopButtonWClass" or
+        "ToolbarWindow32" or
+        "SysPager" or
+        "Button";
 
     private int ComputeDockedX(Win32Taskbar.RECT trayRect, int myWidth, double scale)
     {
@@ -437,40 +532,165 @@ internal sealed class TaskbarWidget : IDisposable
             notifyLeftRel = notifyRect.Left - trayRect.Left;
         }
 
-        int rightAnchor = notifyLeftRel;
+        int margin = (int)Math.Round(2 * scale);
         int halfTray = trayRect.Width / 2;
-        int maxSiblingW = (int)(420 * scale);
+        int maxSiblingW = (int)(450 * scale);
+        int minSiblingH = Math.Max(16, trayRect.Height / 2);
+        var nowUtc = DateTime.UtcNow;
+
+        var occupied = new List<HorizontalSpan>(4);
+        var seenHandles = new HashSet<IntPtr>();
 
         Win32Taskbar.EnumChildWindows(_trayHwnd, (hChild, _) =>
         {
             if (hChild == _widgetHwnd || hChild == notifyHwnd) return true;
             if (Win32Taskbar.GetParent(hChild) != _trayHwnd) return true;
-            if (!Win32Taskbar.IsWindowVisible(hChild)) return true;
-
-            if (!Win32Taskbar.GetWindowRect(hChild, out var r)) return true;
-            if (r.Width <= 0 || r.Width > maxSiblingW) return true;
-
-            int leftRel = r.Left - trayRect.Left;
-            int rightRel = r.Right - trayRect.Left;
-
-            if (leftRel < halfTray || rightRel > notifyLeftRel + (int)(20 * scale))
-                return true;
 
             string cls = Win32Taskbar.GetClassNameFast(hChild);
-            if (cls is "TrayNotifyWnd" or "ReBarWindow32" or "TrayDummySearchControl" or
-                "MSTaskSwWClass" or "Windows.UI.Composition.DesktopWindowContentBridge" or
-                "Start" or "TrayButton")
-                return true;
+            if (IsSystemTaskbarChildClass(cls)) return true;
 
-            if (leftRel < rightAnchor)
-                rightAnchor = leftRel;
+            bool visible = Win32Taskbar.IsWindowVisible(hChild);
+            if (!Win32Taskbar.GetWindowRect(hChild, out var r)) return true;
+
+            if (visible)
+            {
+                if (r.Width <= 0 || r.Width > maxSiblingW || r.Height < minSiblingH)
+                    return true;
+
+                int leftRel = r.Left - trayRect.Left;
+                int rightRel = r.Right - trayRect.Left;
+
+                // Consider ANY third-party widget in the right half of the taskbar (never drop siblings whose right edge temporarily extends into an expanding TrayNotifyWnd)
+                if (leftRel < halfTray || leftRel >= trayRect.Width)
+                    return true;
+
+                seenHandles.Add(hChild);
+                _siblingMemory[hChild] = new SiblingSlot(r.Width, leftRel, rightRel, nowUtc);
+
+                if (rightRel > notifyLeftRel)
+                {
+                    // TrayNotifyWnd just expanded left over this sibling; reserve both its current span and the slot it will slide into
+                    int predRight = notifyLeftRel - margin;
+                    int predLeft = predRight - r.Width;
+                    occupied.Add(new HorizontalSpan(Math.Min(leftRel, predLeft), Math.Max(rightRel, predRight)));
+                }
+                else
+                {
+                    occupied.Add(new HorizontalSpan(leftRel, rightRel));
+                }
+            }
+            else if (_siblingMemory.TryGetValue(hChild, out var mem))
+            {
+                seenHandles.Add(hChild);
+                // Hold the sibling's slot briefly on transient hides (e.g. refresh / quick wake) so we do not flash into its slot
+                if ((nowUtc - mem.LastVisibleUtc).TotalSeconds <= SiblingHideHoldSeconds)
+                {
+                    int holdRight = Math.Min(mem.RightRel, notifyLeftRel - margin);
+                    int holdLeft = holdRight - mem.Width;
+                    occupied.Add(new HorizontalSpan(holdLeft, holdRight));
+                }
+            }
 
             return true;
         }, IntPtr.Zero);
 
-        int margin = (int)Math.Round(2 * scale);
-        int x = rightAnchor - myWidth - margin;
+        // Prune destroyed or long-gone sibling records
+        if (_siblingMemory.Count > 0)
+        {
+            List<IntPtr>? stale = null;
+            foreach (var kv in _siblingMemory)
+            {
+                if (!seenHandles.Contains(kv.Key) && (!Win32Taskbar.IsWindow(kv.Key) || (nowUtc - kv.Value.LastVisibleUtc).TotalSeconds > 30))
+                {
+                    stale ??= new List<IntPtr>();
+                    stale.Add(kv.Key);
+                }
+            }
+            if (stale != null)
+            {
+                foreach (var k in stale) _siblingMemory.Remove(k);
+            }
+        }
+
+        // Pack into the rightmost non-overlapping slot to the left of TrayNotifyWnd
+        occupied.Sort((a, b) => b.Right.CompareTo(a.Right));
+        int candRight = notifyLeftRel - margin;
+
+        for (int pass = 0; pass <= occupied.Count; pass++)
+        {
+            bool collided = false;
+            int candLeft = candRight - myWidth;
+
+            foreach (var span in occupied)
+            {
+                if (candLeft < span.Right + margin && candRight > span.Left - margin)
+                {
+                    candRight = Math.Min(candRight, span.Left - margin);
+                    collided = true;
+                    break;
+                }
+            }
+
+            if (!collided) break;
+        }
+
+        int x = candRight - myWidth;
         return Math.Max(halfTray, x);
+    }
+
+    private void InstallWinEventHooks()
+    {
+        if (_hookShowHide == IntPtr.Zero)
+        {
+            _hookShowHide = Win32Taskbar.SetWinEventHook(
+                Win32Taskbar.EVENT_OBJECT_CREATE,
+                Win32Taskbar.EVENT_OBJECT_HIDE,
+                IntPtr.Zero,
+                _winEventProc,
+                0,
+                0,
+                Win32Taskbar.WINEVENT_OUTOFCONTEXT | Win32Taskbar.WINEVENT_SKIPOWNPROCESS);
+        }
+
+        if (_hookLocation == IntPtr.Zero)
+        {
+            _hookLocation = Win32Taskbar.SetWinEventHook(
+                Win32Taskbar.EVENT_OBJECT_LOCATIONCHANGE,
+                Win32Taskbar.EVENT_OBJECT_LOCATIONCHANGE,
+                IntPtr.Zero,
+                _winEventProc,
+                0,
+                0,
+                Win32Taskbar.WINEVENT_OUTOFCONTEXT | Win32Taskbar.WINEVENT_SKIPOWNPROCESS);
+        }
+    }
+
+    private void UninstallWinEventHooks()
+    {
+        if (_hookShowHide != IntPtr.Zero)
+        {
+            Win32Taskbar.UnhookWinEvent(_hookShowHide);
+            _hookShowHide = IntPtr.Zero;
+        }
+        if (_hookLocation != IntPtr.Zero)
+        {
+            Win32Taskbar.UnhookWinEvent(_hookLocation);
+            _hookLocation = IntPtr.Zero;
+        }
+    }
+
+    private void OnWinEvent(
+        IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+    {
+        if (_disposed || _inLayout) return;
+        if (idObject != Win32Taskbar.OBJID_WINDOW || idChild != Win32Taskbar.CHILDID_SELF) return;
+        if (hwnd == IntPtr.Zero || hwnd == _widgetHwnd || _trayHwnd == IntPtr.Zero) return;
+
+        // O(1) filter: only react to Shell_TrayWnd itself or its direct children (TrayNotifyWnd, WirelessBatteryWidget, etc.)
+        if (hwnd != _trayHwnd && Win32Taskbar.GetParent(hwnd) != _trayHwnd)
+            return;
+
+        RenderAndPosition(forceLayout: false);
     }
 
     private void RenderDirectWriteSurface(
@@ -812,6 +1032,7 @@ internal sealed class TaskbarWidget : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        UninstallWinEventHooks();
         ReleaseRenderResources();
         DestroyWidgetAndTooltip();
         if (_hostHwnd != IntPtr.Zero && Win32Taskbar.IsWindow(_hostHwnd))
